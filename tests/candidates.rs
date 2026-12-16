@@ -1,13 +1,17 @@
 use arrow_array::{
     ArrayRef, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array,
-    Int32Array, Int64Array, StringArray,
+    Int32Array, Int64Array, RecordBatch, StringArray,
 };
-use arrow_schema::Field;
-use parquet::basic::Compression;
+use arrow_schema::{Field, Schema};
+use parquet::{
+    arrow::{ArrowSchemaConverter, ArrowWriter},
+    basic::Compression,
+    file::properties::WriterProperties,
+};
 use parquet_column_grained_rewriter::{encode_column, Candidate};
 use std::sync::Arc;
 
-const ROWS: usize = 50_000;
+const ROWS: usize = 150_000;
 
 /// One column of every physical type the Arrow writer produces, with repeated,
 /// sorted and null values. The decimal is written as INT32.
@@ -52,6 +56,31 @@ fn every_candidate_writes_every_type() {
             let metadata = &chunks[0].close().metadata;
             assert_eq!(metadata.num_values(), ROWS as i64, "{candidate} on {}", field.name());
             assert!(metadata.compressed_size() > 0);
+        }
+    }
+}
+
+/// The size of a column is the size `ArrowWriter` gives it in a file that is
+/// written in batches of 65,536 rows.
+#[test]
+fn chunk_has_the_size_arrow_writer_writes() {
+    for (field, array) in columns() {
+        let schema = Arc::new(Schema::new(vec![field.clone()]));
+        let descr = ArrowSchemaConverter::new().convert(&schema).unwrap();
+        for candidate in Candidate::ALL {
+            let props = candidate.apply(WriterProperties::builder(), &descr).build();
+            let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props)).unwrap();
+            let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()]).unwrap();
+            for offset in (0..ROWS).step_by(65_536) {
+                writer.write(&batch.slice(offset, 65_536.min(ROWS - offset))).unwrap();
+            }
+            let file = writer.close().unwrap();
+            let expected = file.row_group(0).column(0).compressed_size();
+
+            let chunks =
+                encode_column(&field, &array, candidate, Compression::UNCOMPRESSED, None).unwrap();
+            let size = chunks[0].close().metadata.compressed_size();
+            assert_eq!(size, expected, "{candidate} on {}", field.name());
         }
     }
 }

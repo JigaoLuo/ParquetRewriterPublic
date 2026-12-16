@@ -308,6 +308,11 @@ fn estimate_column_chunk_size(
     Ok(chunks.iter().map(|c| c.close().metadata.compressed_size() as usize).sum())
 }
 
+/// The rows given to a column writer in one call. Where the pages of a chunk
+/// end depends on it, so a chunk gets the size it has in a file that
+/// `ArrowWriter` writes in batches of this many rows.
+const WRITE_BATCH_ROWS: usize = 65_536;
+
 /// Writes a column as one candidate with one compression into column chunks, one per leaf.
 /// The size of a combination and the output file both come from here.
 pub fn encode_column(
@@ -334,8 +339,12 @@ pub fn encode_column(
     let (_, factory) = ArrowWriter::try_new(std::io::sink(), schema, Some(props_builder.build()))?
         .into_serialized_writer()?;
     let mut writers = factory.create_column_writers(0)?;
-    for (writer, leaf) in writers.iter_mut().zip(compute_leaves(field, column_array)?) {
-        writer.write(&leaf)?;
+    for offset in (0..column_array.len()).step_by(WRITE_BATCH_ROWS) {
+        let rows = WRITE_BATCH_ROWS.min(column_array.len() - offset);
+        let batch = column_array.slice(offset, rows);
+        for (writer, leaf) in writers.iter_mut().zip(compute_leaves(field, &batch)?) {
+            writer.write(&leaf)?;
+        }
     }
     writers.into_iter().map(|w| w.close()).collect()
 }
