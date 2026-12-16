@@ -1,11 +1,10 @@
-use crate::optimizer::ColumnOptimizer;
+use crate::{candidates::Candidate, optimizer::ColumnOptimizer};
 use clap::{ColorChoice, Parser};
 use log::{info, LevelFilter};
-use parquet::basic::{BrotliLevel, GzipLevel, ZstdLevel, Encoding};
+use parquet::basic::{BrotliLevel, GzipLevel, ZstdLevel};
 use parquet::{basic::Compression, errors::Result};
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
-use std::{path::PathBuf, str::FromStr};
 
 // !! Command-line arguments and enums for compression and optimization strategies
 
@@ -17,81 +16,6 @@ pub enum OptimizerStrategy {
     Threshold,
     /// Only test a specific subset of encodings.
     Lightweight,
-}
-
-/// A builder for creating a list of encodings from a string.
-pub struct EncodingListBuilder(String);
-
-impl EncodingListBuilder {
-    /// Creates a new builder with the input string.
-    pub fn new(s: String) -> Self {
-        Self(s)
-    }
-
-    /// Builds the list of applicable encodings based on the predefined strategy or a custom list.
-    pub fn build(&self, physical_type: parquet::basic::Type) -> Vec<Encoding> {
-        match self.0.to_lowercase().as_str() {
-            "parquet_v2" => get_v2_encodings(physical_type),
-            "parquet_v1" => get_v1_encodings(physical_type),
-            "plain" => vec![Encoding::PLAIN],
-            custom => {
-                // Custom list
-                let requested_encodings: Vec<_> = custom
-                    .split(',')
-                    .map(|s| s.trim().to_uppercase())
-                    .filter_map(|s| Encoding::from_str(&s).ok())
-                    .collect();
-
-                // Filter them by what's applicable for the physical type
-                let applicable_encodings = get_v2_encodings(physical_type);
-                applicable_encodings
-                    .into_iter()
-                    .filter(|enc| requested_encodings.contains(enc))
-                    .collect()
-            }
-        }
-    }
-}
-
-/// Returns encodings applicable for Parquet V2.
-fn get_v2_encodings(physical_type: parquet::basic::Type) -> Vec<Encoding> {
-    use parquet::basic::Type::*;
-    match physical_type {
-        BOOLEAN => vec![Encoding::PLAIN, Encoding::RLE],
-        INT32 | INT64 => vec![
-            Encoding::PLAIN,
-            Encoding::RLE_DICTIONARY,
-            Encoding::DELTA_BINARY_PACKED,
-        ],
-        INT96 => vec![Encoding::PLAIN, Encoding::RLE_DICTIONARY],
-        FLOAT | DOUBLE => vec![
-            Encoding::PLAIN,
-            Encoding::RLE_DICTIONARY,
-            Encoding::DELTA_BINARY_PACKED,
-            Encoding::BYTE_STREAM_SPLIT,
-        ],
-        BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY => vec![
-            Encoding::PLAIN,
-            Encoding::RLE_DICTIONARY,
-            Encoding::DELTA_LENGTH_BYTE_ARRAY,
-            Encoding::DELTA_BYTE_ARRAY,
-        ],
-    }
-}
-
-/// Returns encodings applicable for Parquet V1.
-fn get_v1_encodings(physical_type: parquet::basic::Type) -> Vec<Encoding> {
-    use parquet::basic::Type::*;
-    let v1_encodings = vec![
-        Encoding::PLAIN,
-        Encoding::RLE,
-        Encoding::RLE_DICTIONARY,
-    ];
-    let all_encodings = get_v2_encodings(physical_type);
-    all_encodings
-        .into_iter()
-        .filter(|e| v1_encodings.contains(e))
-        .collect()
 }
 
 #[derive(Debug, Parser)]
@@ -159,17 +83,24 @@ pub struct Args {
     #[clap(flatten)]
     pub threshold_opts: ThresholdOptions,
 
-    /// Specifies the encoding strategy or a custom list of encodings to test.
+    /// The encoding candidates to choose from for each column, comma-separated.
     ///
-    /// Predefined strategies:
-    /// - `parquet_v2`: (Default) Use modern encodings like DELTA_BINARY_PACKED.
-    /// - `parquet_v1`: Use a restricted set (PLAIN, RLE, RLE_DICTIONARY).
-    /// - `plain`: Use only PLAIN encoding.
+    /// - `plain`: V2 pages, no dictionary, PLAIN.
+    /// - `v1`: V1 pages, dictionary up to 1 MiB, then PLAIN.
+    /// - `v2`: V2 pages, dictionary up to 1 MiB, then DELTA_BINARY_PACKED, DELTA_BYTE_ARRAY or RLE by type.
+    /// - `v2alp`: as `v2`, with ALP for FLOAT and DOUBLE.
+    /// - `enc1`: V2 pages, no dictionary, DELTA_BINARY_PACKED, ALP or DELTA_LENGTH_BYTE_ARRAY by type.
+    /// - `enc2`: V2 pages, no dictionary, BYTE_STREAM_SPLIT, DELTA_BYTE_ARRAY for BYTE_ARRAY.
+    /// - `dictbig`: as `v2alp`, dictionary up to 1 GiB.
     ///
-    /// Custom list (comma-separated, case-insensitive):
-    /// e.g., `plain,delta_binary_packed`
-    #[clap(long, default_value = "parquet_v2", value_name = "STRATEGY_OR_LIST")]
-    pub encodings: String,
+    /// Of two candidates with the same size, the one listed first is chosen.
+    #[clap(
+        long,
+        value_delimiter = ',',
+        default_value = "plain,v1,v2,v2alp,enc1,enc2,dictbig",
+        value_name = "LIST"
+    )]
+    pub candidates: Vec<Candidate>,
 }
 
 /// A wrapper for `parquet::basic::Compression` to make it hashable for deduplication.

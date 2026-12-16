@@ -1,8 +1,8 @@
-use super::optimizer;
+use super::{candidates::Candidate, optimizer};
 use chrono::Local;
 use log::info;
 use parquet::{
-    basic::{Compression, Encoding},
+    basic::Compression,
     errors::Result,
 };
 use std::fmt::Write as FmtWrite;
@@ -30,11 +30,11 @@ impl RowGroupReport {
         column_name: &str,
         optim_result: &optimizer::ColumnOptimizationResult,
     ) {
-        for (encoding, compression_sizes) in &optim_result.all_results {
+        for (candidate, compression_sizes) in &optim_result.all_results {
             self.full_report_rows.push(FullReportRow {
                 row_group_index: self.rg_idx,
                 column_name: column_name.to_string(),
-                encoding: *encoding,
+                candidate: *candidate,
                 compression_sizes: compression_sizes.clone(),
             });
         }
@@ -45,7 +45,7 @@ impl RowGroupReport {
 pub struct FullReportRow {
     pub row_group_index: usize,
     pub column_name: String,
-    pub encoding: Encoding,
+    pub candidate: Candidate,
     /// Maps a compression type to its estimated size in bytes.
     pub compression_sizes: std::collections::HashMap<std::mem::Discriminant<Compression>, usize>,
 }
@@ -124,7 +124,7 @@ impl<'a> ReportGenerator<'a> {
         );
         let mut writer = File::create(final_path)?;
 
-        let mut header = "RowGroupIndex,Column,Encoding".to_string();
+        let mut header = "RowGroupIndex,Column,Candidate".to_string();
         for comp in self.compressions_tested {
             write!(header, ",{:?}", comp).expect("Failed to write compression type to header");
         }
@@ -133,8 +133,8 @@ impl<'a> ReportGenerator<'a> {
         for report in self.reports {
             for row_data in &report.full_report_rows {
                 let mut line = format!(
-                    "{},{},{:?}",
-                    row_data.row_group_index, row_data.column_name, row_data.encoding
+                    "{},{},{}",
+                    row_data.row_group_index, row_data.column_name, row_data.candidate
                 );
                 for comp in self.compressions_tested {
                     let size_val = row_data

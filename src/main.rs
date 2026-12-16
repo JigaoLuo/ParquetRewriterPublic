@@ -1,6 +1,7 @@
 // filepath: /parquet-column-grained-rewriter/parquet-column-grained-rewriter/src/main.rs
 // This file is the entry point of the application, utilizing components defined in lib.rs.
 
+mod candidates;
 mod cli;
 mod optimizer;
 mod processing;

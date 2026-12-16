@@ -1,25 +1,28 @@
+use crate::candidates::Candidate;
 use arrow_array::ArrayRef;
 use arrow_schema::{Field, Schema};
 use parquet::{
-    arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowWriter},
-    basic::{Compression, Encoding},
+    arrow::{
+        arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowWriter},
+        ArrowSchemaConverter,
+    },
+    basic::Compression,
     errors::Result,
     file::properties::WriterProperties,
-    schema::types::ColumnPath,
 };
 use rayon::prelude::*;
 use std::{collections::HashMap, mem::Discriminant, sync::Arc};
 
-/// The results of analyzing a single column for the best encoding/compression.
+/// The results of analyzing a single column for the best candidate/compression.
 pub struct ColumnOptimizationResult {
-    /// All combinations of encoding and compression and the size of their column chunk.
-    pub all_results: Vec<(Encoding, HashMap<Discriminant<Compression>, usize>)>,
-    pub best_encoding: Encoding,
+    /// All combinations of candidate and compression and the size of their column chunk.
+    pub all_results: Vec<(Candidate, HashMap<Discriminant<Compression>, usize>)>,
+    pub best_candidate: Candidate,
     pub best_compression: Compression,
     pub min_size: usize,
 }
 
-/// A trait for defining a strategy to find the best encoding/compression for a column.
+/// A trait for defining a strategy to find the best candidate/compression for a column.
 pub trait ColumnOptimizer {
     /// Returns the name of the optimizer.
     fn name(&self) -> &'static str;
@@ -30,13 +33,13 @@ pub trait ColumnOptimizer {
         rg_idx: usize,
         field: &Field,
         column_array: &ArrayRef,
-        applicable_encodings: &[Encoding],
+        candidates: &[Candidate],
         compressions_to_test: &[Compression],
         page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult>;
 }
 
-/// An optimizer that exhaustively checks every combination of encoding and compression.
+/// An optimizer that exhaustively checks every combination of candidate and compression.
 pub struct BruteForceOptimizer;
 impl ColumnOptimizer for BruteForceOptimizer {
     fn name(&self) -> &'static str {
@@ -48,7 +51,7 @@ impl ColumnOptimizer for BruteForceOptimizer {
         _rg_idx: usize,
         field: &Field,
         column_array: &ArrayRef,
-        applicable_encodings: &[Encoding],
+        candidates: &[Candidate],
         compressions_to_test: &[Compression],
         page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
@@ -56,30 +59,30 @@ impl ColumnOptimizer for BruteForceOptimizer {
         let all_results = enumerate_all_combinations(
             field,
             column_array,
-            applicable_encodings,
+            candidates,
             compressions_to_test,
             page_row_limit,
         )?;
 
         // --- Find Best Combination ---
-        let ((best_encoding, best_compression), min_size) = all_results
+        let ((best_candidate, best_compression), min_size) = all_results
             .iter()
-            .flat_map(|(encoding, sizes)| {
+            .flat_map(|(candidate, sizes)| {
                 // We need to find the original `Compression` value for the best config.
                 sizes.iter().map(move |(disc, size)| {
                     let compression = *compressions_to_test
                         .iter()
                         .find(|c| std::mem::discriminant(*c) == *disc)
                         .unwrap(); // This is safe as the map is built from this vec
-                    ((*encoding, compression), *size)
+                    ((*candidate, compression), *size)
                 })
             })
             .min_by_key(|&(_, size)| size)
-            .unwrap_or(((Encoding::PLAIN, Compression::UNCOMPRESSED), usize::MAX));
+            .unwrap_or(((Candidate::Plain, Compression::UNCOMPRESSED), usize::MAX));
 
         Ok(ColumnOptimizationResult {
             all_results,
-            best_encoding,
+            best_candidate,
             best_compression,
             min_size,
         })
@@ -102,51 +105,51 @@ impl ColumnOptimizer for ThresholdOptimizer {
         rg_idx: usize,
         field: &Field,
         column_array: &ArrayRef,
-        applicable_encodings: &[Encoding],
+        candidates: &[Candidate],
         compressions_to_test: &[Compression],
         page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
         let all_results = enumerate_all_combinations(
             field,
             column_array,
-            applicable_encodings,
+            candidates,
             compressions_to_test,
             page_row_limit,
         )?;
 
         let mut final_candidates = Vec::new();
 
-        // Find the baseline size using PLAIN encoding, uncompressed.
+        // Find the baseline size using PLAIN candidate, uncompressed.
         let plain_uncompressed_size = all_results
             .iter()
-            .find(|(e, _)| *e == Encoding::PLAIN)
+            .find(|(c, _)| *c == Candidate::Plain)
             .and_then(|(_, sizes)| sizes.get(&std::mem::discriminant(&Compression::UNCOMPRESSED)))
             .cloned()
             .unwrap_or(usize::MAX);
 
-        for (encoding, compression_sizes) in &all_results {
+        for (candidate, compression_sizes) in &all_results {
             let encoded_uncompressed_size = compression_sizes
                 .get(&std::mem::discriminant(&Compression::UNCOMPRESSED))
                 .cloned()
                 .unwrap_or(usize::MAX);
 
-            // Step 1: Check if the encoding itself is worthwhile compared to PLAIN.
+            // Step 1: Check if the candidate itself is worthwhile compared to PLAIN.
             if encoded_uncompressed_size
                 >= (plain_uncompressed_size as f64 * (1.0 - self.encoding_threshold / 100.0))
                     as usize
             {
-                if *encoding != Encoding::PLAIN {
+                if *candidate != Candidate::Plain {
                     // Don't log for the baseline itself
                     log::trace!(
-                            "[{}] RG {}, Col '{}': Encoding {:?} did not meet the {:.1}% size reduction threshold over PLAIN. Consider the compression is useful, but the encoding is not.",
-                            self.name(), rg_idx, field.name(), encoding, self.encoding_threshold
+                            "[{}] RG {}, Col '{}': Candidate {} did not meet the {:.1}% size reduction threshold over PLAIN. Consider the compression is useful, but the candidate is not.",
+                            self.name(), rg_idx, field.name(), candidate, self.encoding_threshold
                         );
                 }
-                // NOTE: Consider the compression is useful, but the encoding is not.
-                // continue; // Skip to the next encoding
+                // NOTE: Consider the compression is useful, but the candidate is not.
+                // continue; // Skip to the next candidate
             }
 
-            // Step 2: For this worthy encoding, check which compressions are worthwhile.
+            // Step 2: For this worthy candidate, check which compressions are worthwhile.
             let worthy_compressions: Vec<_> = compression_sizes
                 .iter()
                 .filter(|&(_, &size)| {
@@ -158,12 +161,12 @@ impl ColumnOptimizer for ThresholdOptimizer {
 
             if worthy_compressions.is_empty() {
                 log::trace!(
-                        "[{}] RG {}, Col '{}': For encoding {:?}, no compression met the {:.1}% threshold. Using UNCOMPRESSED.",
-                        self.name(), rg_idx, field.name(), encoding, self.compression_threshold
+                        "[{}] RG {}, Col '{}': For candidate {:?}, no compression met the {:.1}% threshold. Using UNCOMPRESSED.",
+                        self.name(), rg_idx, field.name(), candidate, self.compression_threshold
                     );
-                // If no compression is "worth it", the candidate is the uncompressed version of this encoding.
+                // If no compression is "worth it", the candidate is the uncompressed version of this candidate.
                 final_candidates.push((
-                    (*encoding, Compression::UNCOMPRESSED),
+                    (*candidate, Compression::UNCOMPRESSED),
                     encoded_uncompressed_size,
                 ));
             } else {
@@ -173,34 +176,34 @@ impl ColumnOptimizer for ThresholdOptimizer {
                         .iter()
                         .find(|c| std::mem::discriminant(*c) == *disc)
                         .unwrap();
-                    final_candidates.push(((*encoding, compression), *size));
+                    final_candidates.push(((*candidate, compression), *size));
                 }
             }
         }
 
         if final_candidates.is_empty() {
             log::trace!(
-                    "[{}] RG {}, Col '{}': No encoding/compression combination offered a benefit. Defaulting to PLAIN/UNCOMPRESSED.",
+                    "[{}] RG {}, Col '{}': No candidate/compression combination offered a benefit. Defaulting to PLAIN/UNCOMPRESSED.",
                     self.name(),
                     rg_idx,
                     field.name()
                 );
             // Ensure there's always at least the default option
             final_candidates.push((
-                (Encoding::PLAIN, Compression::UNCOMPRESSED),
+                (Candidate::Plain, Compression::UNCOMPRESSED),
                 plain_uncompressed_size,
             ));
         }
 
         // From all candidates, pick the absolute best one.
-        let ((best_encoding, best_compression), min_size) = final_candidates
+        let ((best_candidate, best_compression), min_size) = final_candidates
             .into_iter()
             .min_by_key(|&(_, size)| size)
             .unwrap(); // Safe due to the push above
 
         Ok(ColumnOptimizationResult {
             all_results,
-            best_encoding,
+            best_candidate,
             best_compression,
             min_size,
         })
@@ -220,7 +223,7 @@ impl ColumnOptimizer for LightweightOptimizer {
         _rg_idx: usize,
         field: &Field,
         column_array: &ArrayRef,
-        applicable_encodings: &[Encoding],
+        candidates: &[Candidate],
         compressions_to_test: &[Compression],
         page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
@@ -229,65 +232,65 @@ impl ColumnOptimizer for LightweightOptimizer {
         let all_results = enumerate_all_combinations(
             field,
             column_array,
-            applicable_encodings,
+            candidates,
             compressions_to_test,
             page_row_limit,
         )?;
 
-        let ((best_encoding, best_compression), min_size) = all_results
+        let ((best_candidate, best_compression), min_size) = all_results
             .iter()
-            .flat_map(|(encoding, sizes)| {
+            .flat_map(|(candidate, sizes)| {
                 sizes.iter().map(move |(disc, size)| {
                     let compression = *compressions_to_test
                         .iter()
                         .find(|c| std::mem::discriminant(*c) == *disc)
                         .unwrap();
-                    ((*encoding, compression), *size)
+                    ((*candidate, compression), *size)
                 })
             })
             .min_by_key(|&(_, size)| size)
-            .unwrap_or(((Encoding::PLAIN, Compression::UNCOMPRESSED), usize::MAX));
+            .unwrap_or(((Candidate::Plain, Compression::UNCOMPRESSED), usize::MAX));
 
         Ok(ColumnOptimizationResult {
             all_results,
-            best_encoding,
+            best_candidate,
             best_compression,
             min_size,
         })
     }
 }
 
-/// Helper function to exhaustively test all encoding/compression combinations for a column.
+/// Helper function to exhaustively test all candidate/compression combinations for a column.
 ///
 /// This can be reused by different `ColumnOptimizer` implementations.
 fn enumerate_all_combinations(
     field: &Field,
     column_array: &ArrayRef,
-    applicable_encodings: &[Encoding],
+    candidates: &[Candidate],
     compressions_to_test: &[Compression],
     page_row_limit: Option<usize>,
-) -> Result<Vec<(Encoding, HashMap<Discriminant<Compression>, usize>)>> {
-    let results: Vec<_> = applicable_encodings
+) -> Result<Vec<(Candidate, HashMap<Discriminant<Compression>, usize>)>> {
+    let results: Vec<_> = candidates
             .into_par_iter()
-            .map(|&encoding| {
+            .map(|&candidate| {
                 let mut compression_sizes = HashMap::new();
                 for &compression in compressions_to_test {
-                    match estimate_column_chunk_size(field, column_array, encoding, compression, page_row_limit) {
+                    match estimate_column_chunk_size(field, column_array, candidate, compression, page_row_limit) {
                         Ok(size) => {
                             compression_sizes.insert(std::mem::discriminant(&compression), size);
                         }
                         Err(e) => {
                             log::warn!(
-                                "Could not estimate size for column '{}' with encoding={:?} and compression={:?}. Skipping. Reason: {}",
+                                "Could not estimate size for column '{}' with candidate={:?} and compression={:?}. Skipping. Reason: {}",
                                 field.name(),
-                                encoding,
+                                candidate,
                                 compression,
                                 e
                             );
                         }
                     }
                 }
-                (encoding, compression_sizes)
+                (candidate, compression_sizes)
             })
             .collect();
     Ok(results)
@@ -297,37 +300,29 @@ fn enumerate_all_combinations(
 fn estimate_column_chunk_size(
     field: &Field,
     column_array: &ArrayRef,
-    encoding: Encoding,
+    candidate: Candidate,
     compression: Compression,
     page_row_limit: Option<usize>,
 ) -> Result<usize> {
-    let chunks = encode_column(field, column_array, encoding, compression, page_row_limit)?;
+    let chunks = encode_column(field, column_array, candidate, compression, page_row_limit)?;
     Ok(chunks.iter().map(|c| c.close().metadata.compressed_size() as usize).sum())
 }
 
-/// Writes a column with one encoding and compression into column chunks, one per leaf.
+/// Writes a column as one candidate with one compression into column chunks, one per leaf.
 /// The size of a combination and the output file both come from here.
 pub fn encode_column(
     field: &Field,
     column_array: &ArrayRef,
-    encoding: Encoding,
+    candidate: Candidate,
     compression: Compression,
     page_row_limit: Option<usize>,
 ) -> Result<Vec<ArrowColumnChunk>> {
-    let column_path = ColumnPath::from(field.name().as_str());
+    let schema = Arc::new(Schema::new(vec![field.clone()]));
+    let columns = ArrowSchemaConverter::new().convert(&schema)?;
 
-    let mut props_builder = WriterProperties::builder();
-    if encoding == Encoding::RLE_DICTIONARY {
-        props_builder = props_builder
-            .set_column_dictionary_enabled(column_path.clone(), true)
-            .set_dictionary_page_size_limit(usize::MAX);
-    } else {
-        props_builder = props_builder
-            .set_column_dictionary_enabled(column_path.clone(), false)
-            .set_column_encoding(column_path.clone(), encoding);
-    }
-
-    props_builder = props_builder.set_column_compression(column_path, compression);
+    let mut props_builder = candidate
+        .apply(WriterProperties::builder(), &columns)
+        .set_compression(compression);
     if let Some(limit) = page_row_limit {
         // --page-count: only the row count ends a page.
         props_builder = props_builder
@@ -336,7 +331,6 @@ pub fn encode_column(
     }
 
     // Column writers come from a file writer, which gives them their properties.
-    let schema = Arc::new(Schema::new(vec![field.clone()]));
     let (_, factory) = ArrowWriter::try_new(std::io::sink(), schema, Some(props_builder.build()))?
         .into_serialized_writer()?;
     let mut writers = factory.create_column_writers(0)?;

@@ -1,5 +1,6 @@
 use crate::{
-    cli::{parse_size_string, Args, EncodingListBuilder},
+    candidates::Candidate,
+    cli::{parse_size_string, Args},
     optimizer::{encode_column, ColumnOptimizer},
     reporting::RowGroupReport,
 };
@@ -11,7 +12,7 @@ use parquet::{
         arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector},
         arrow_writer::ArrowColumnChunk,
     },
-    basic::{Compression, Encoding, Type},
+    basic::Compression,
     errors::Result,
     file::metadata::{ColumnChunkMetaData, ParquetMetaData},
 };
@@ -21,7 +22,7 @@ use std::{fs::File, path::Path};
 
 /// Holds the optimal configuration for a single column.
 pub struct ColumnConfig {
-    pub encoding: Encoding,
+    pub candidate: Candidate,
     pub compression: Compression,
 }
 
@@ -189,17 +190,13 @@ fn determine_row_group_count(
                 let batch = reader.next().unwrap()?;
 
                 let mut estimated_rg_size = 0;
-                let encoding_builder = EncodingListBuilder::new(args.encodings.clone());
                 for (col_idx, col_array) in batch.columns().iter().enumerate() {
                     let field = arrow_schema.field(col_idx);
-                    let physical_type =
-                        file_metadata.row_group(rg_idx).column(col_idx).column_type();
-                    let encodings = encoding_builder.build(physical_type);
                     let optim_result = optimizer.find_best_config(
                         rg_idx,
                         field,
                         col_array,
-                        &encodings,
+                        &args.candidates,
                         compressions_to_test,
                         None,
                     )?;
@@ -397,7 +394,6 @@ pub fn generate_recipes_from_plan(
     };
 
     info!("Beginning creating row group recipes in parallel...");
-    let encoding_builder = EncodingListBuilder::new(args.encodings.clone());
     let results: Vec<_> = rg_plans
         .into_par_iter()
         .map(|plan| {
@@ -451,7 +447,7 @@ pub fn generate_recipes_from_plan(
                 arrow_schema,
                 compressions_to_test,
                 optimizer,
-                &encoding_builder,
+                &args.candidates,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -546,7 +542,7 @@ fn read_batch_in_parallel_chunks(
         .map_err(|e| parquet::errors::ParquetError::ArrowError(e.to_string()))
 }
 
-/// Finds the optimal encoding and compression for each column in a record batch.
+/// Finds the optimal candidate and compression for each column in a record batch.
 ///
 /// This function parallelizes the optimization process across all columns in the batch.
 ///
@@ -561,7 +557,7 @@ fn find_best_column_configs(
     arrow_schema: &Schema,
     compressions_to_test: &[Compression],
     optimizer: &(dyn ColumnOptimizer + Send + Sync),
-    encoding_builder: &EncodingListBuilder,
+    candidates: &[Candidate],
     page_row_limit: Option<usize>,
 ) -> Result<(Vec<ColumnConfig>, RowGroupReport)> {
     let mut report = RowGroupReport::new(rg_idx);
@@ -586,17 +582,14 @@ fn find_best_column_configs(
         .map(
             |&(
                 _col_idx, // Not needed here, but part of the enumerated tuple
-                ((col_chunk_meta, field), column_array),
+                ((_col_chunk_meta, field), column_array),
             )| {
-                let physical_type = col_chunk_meta.column_descr().physical_type();
-                let applicable_encodings = encoding_builder.build(physical_type);
-
                 // The optimizer finds the best configuration for this column.
                 let optim_result = optimizer.find_best_config(
                     rg_idx,
                     field,
                     column_array,
-                    &applicable_encodings,
+                    candidates,
                     compressions_to_test,
                     page_row_limit,
                 )?;
@@ -616,7 +609,7 @@ fn find_best_column_configs(
 
         // Store the best configuration for building writer properties.
         best_configs.push(ColumnConfig {
-            encoding: optim_result.best_encoding,
+            candidate: optim_result.best_candidate,
             compression: optim_result.best_compression,
         });
     }
@@ -641,7 +634,7 @@ fn calculate_page_row_limit(
     Some((total_rows + target_page_count - 1) / target_page_count)
 }
 
-/// Processes a single row group: finds the best encoding for each column,
+/// Processes a single row group: finds the best candidate for each column,
 /// and returns the column chunks written with it.
 pub fn create_rg_recipe(
     rg_idx: usize,
@@ -651,7 +644,7 @@ pub fn create_rg_recipe(
     arrow_schema: &Schema,
     compressions_to_test: &[Compression],
     optimizer: &(dyn ColumnOptimizer + Send + Sync),
-    encoding_builder: &EncodingListBuilder,
+    candidates: &[Candidate],
 ) -> Result<(RowGroupRecipe, RowGroupReport)> {
     let page_row_limit = calculate_page_row_limit(batch.num_rows(), page_count);
 
@@ -663,7 +656,7 @@ pub fn create_rg_recipe(
         arrow_schema,
         compressions_to_test,
         optimizer,
-        encoding_builder,
+        candidates,
         page_row_limit,
     )?;
 
@@ -675,7 +668,7 @@ pub fn create_rg_recipe(
             encode_column(
                 arrow_schema.field(col_idx),
                 batch.column(col_idx),
-                config.encoding,
+                config.candidate,
                 config.compression,
                 page_row_limit,
             )
