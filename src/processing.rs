@@ -193,7 +193,6 @@ fn determine_row_group_count(
                 for (col_idx, col_array) in batch.columns().iter().enumerate() {
                     let field = arrow_schema.field(col_idx);
                     let optim_result = optimizer.find_best_config(
-                        rg_idx,
                         field,
                         col_array,
                         &args.candidates,
@@ -592,7 +591,6 @@ fn find_best_column_configs(
             )| {
                 // The optimizer finds the best configuration for this column.
                 let optim_result = optimizer.find_best_config(
-                    rg_idx,
                     field,
                     column_array,
                     candidates,

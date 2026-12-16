@@ -22,21 +22,69 @@ pub struct ColumnOptimizationResult {
     pub min_size: usize,
 }
 
+/// The sizes of one column: for each candidate, the size with each compression.
+pub type ColumnSizes = [(Candidate, HashMap<Discriminant<Compression>, usize>)];
+
 /// A trait for defining a strategy to find the best candidate/compression for a column.
 pub trait ColumnOptimizer {
     /// Returns the name of the optimizer.
     fn name(&self) -> &'static str;
 
+    /// Chooses the best combination from the sizes of all of them.
+    fn choose(
+        &self,
+        field: &Field,
+        all_results: &ColumnSizes,
+        compressions_to_test: &[Compression],
+    ) -> ((Candidate, Compression), usize);
+
     /// Finds the best configuration for a given column.
     fn find_best_config(
         &self,
-        rg_idx: usize,
         field: &Field,
         column_array: &ArrayRef,
         candidates: &[Candidate],
         compressions_to_test: &[Compression],
         page_row_limit: Option<usize>,
-    ) -> Result<ColumnOptimizationResult>;
+    ) -> Result<ColumnOptimizationResult> {
+        let all_results = enumerate_all_combinations(
+            field,
+            column_array,
+            candidates,
+            compressions_to_test,
+            page_row_limit,
+        )?;
+        let ((best_candidate, best_compression), min_size) =
+            self.choose(field, &all_results, compressions_to_test);
+
+        Ok(ColumnOptimizationResult {
+            all_results,
+            best_candidate,
+            best_compression,
+            min_size,
+        })
+    }
+}
+
+/// The smallest of all combinations.
+fn smallest(
+    all_results: &ColumnSizes,
+    compressions_to_test: &[Compression],
+) -> ((Candidate, Compression), usize) {
+    all_results
+        .iter()
+        .flat_map(|(candidate, sizes)| {
+            // We need to find the original `Compression` value for the best config.
+            sizes.iter().map(move |(disc, size)| {
+                let compression = *compressions_to_test
+                    .iter()
+                    .find(|c| std::mem::discriminant(*c) == *disc)
+                    .unwrap(); // This is safe as the map is built from this vec
+                ((*candidate, compression), *size)
+            })
+        })
+        .min_by_key(|&(_, size)| size)
+        .unwrap_or(((Candidate::Plain, Compression::UNCOMPRESSED), usize::MAX))
 }
 
 /// An optimizer that exhaustively checks every combination of candidate and compression.
@@ -46,46 +94,13 @@ impl ColumnOptimizer for BruteForceOptimizer {
         "BruteForceOptimizer"
     }
 
-    fn find_best_config(
+    fn choose(
         &self,
-        _rg_idx: usize,
-        field: &Field,
-        column_array: &ArrayRef,
-        candidates: &[Candidate],
+        _field: &Field,
+        all_results: &ColumnSizes,
         compressions_to_test: &[Compression],
-        page_row_limit: Option<usize>,
-    ) -> Result<ColumnOptimizationResult> {
-        // --- Full Enumeration ---
-        let all_results = enumerate_all_combinations(
-            field,
-            column_array,
-            candidates,
-            compressions_to_test,
-            page_row_limit,
-        )?;
-
-        // --- Find Best Combination ---
-        let ((best_candidate, best_compression), min_size) = all_results
-            .iter()
-            .flat_map(|(candidate, sizes)| {
-                // We need to find the original `Compression` value for the best config.
-                sizes.iter().map(move |(disc, size)| {
-                    let compression = *compressions_to_test
-                        .iter()
-                        .find(|c| std::mem::discriminant(*c) == *disc)
-                        .unwrap(); // This is safe as the map is built from this vec
-                    ((*candidate, compression), *size)
-                })
-            })
-            .min_by_key(|&(_, size)| size)
-            .unwrap_or(((Candidate::Plain, Compression::UNCOMPRESSED), usize::MAX));
-
-        Ok(ColumnOptimizationResult {
-            all_results,
-            best_candidate,
-            best_compression,
-            min_size,
-        })
+    ) -> ((Candidate, Compression), usize) {
+        smallest(all_results, compressions_to_test)
     }
 }
 
@@ -100,23 +115,12 @@ impl ColumnOptimizer for ThresholdOptimizer {
         "ThresholdOptimizer"
     }
 
-    fn find_best_config(
+    fn choose(
         &self,
-        rg_idx: usize,
         field: &Field,
-        column_array: &ArrayRef,
-        candidates: &[Candidate],
+        all_results: &ColumnSizes,
         compressions_to_test: &[Compression],
-        page_row_limit: Option<usize>,
-    ) -> Result<ColumnOptimizationResult> {
-        let all_results = enumerate_all_combinations(
-            field,
-            column_array,
-            candidates,
-            compressions_to_test,
-            page_row_limit,
-        )?;
-
+    ) -> ((Candidate, Compression), usize) {
         let mut final_candidates = Vec::new();
 
         // Find the baseline size using PLAIN candidate, uncompressed.
@@ -127,7 +131,7 @@ impl ColumnOptimizer for ThresholdOptimizer {
             .cloned()
             .unwrap_or(usize::MAX);
 
-        for (candidate, compression_sizes) in &all_results {
+        for (candidate, compression_sizes) in all_results {
             let encoded_uncompressed_size = compression_sizes
                 .get(&std::mem::discriminant(&Compression::UNCOMPRESSED))
                 .cloned()
@@ -141,8 +145,8 @@ impl ColumnOptimizer for ThresholdOptimizer {
                 if *candidate != Candidate::Plain {
                     // Don't log for the baseline itself
                     log::trace!(
-                            "[{}] RG {}, Col '{}': Candidate {} did not meet the {:.1}% size reduction threshold over PLAIN. Consider the compression is useful, but the candidate is not.",
-                            self.name(), rg_idx, field.name(), candidate, self.encoding_threshold
+                            "[{}] Col '{}': Candidate {} did not meet the {:.1}% size reduction threshold over PLAIN. Consider the compression is useful, but the candidate is not.",
+                            self.name(), field.name(), candidate, self.encoding_threshold
                         );
                 }
                 // NOTE: Consider the compression is useful, but the candidate is not.
@@ -161,8 +165,8 @@ impl ColumnOptimizer for ThresholdOptimizer {
 
             if worthy_compressions.is_empty() {
                 log::trace!(
-                        "[{}] RG {}, Col '{}': For candidate {:?}, no compression met the {:.1}% threshold. Using UNCOMPRESSED.",
-                        self.name(), rg_idx, field.name(), candidate, self.compression_threshold
+                        "[{}] Col '{}': For candidate {:?}, no compression met the {:.1}% threshold. Using UNCOMPRESSED.",
+                        self.name(), field.name(), candidate, self.compression_threshold
                     );
                 // If no compression is "worth it", the candidate is the uncompressed version of this candidate.
                 final_candidates.push((
@@ -183,9 +187,8 @@ impl ColumnOptimizer for ThresholdOptimizer {
 
         if final_candidates.is_empty() {
             log::trace!(
-                    "[{}] RG {}, Col '{}': No candidate/compression combination offered a benefit. Defaulting to PLAIN/UNCOMPRESSED.",
+                    "[{}] Col '{}': No candidate/compression combination offered a benefit. Defaulting to PLAIN/UNCOMPRESSED.",
                     self.name(),
-                    rg_idx,
                     field.name()
                 );
             // Ensure there's always at least the default option
@@ -196,17 +199,10 @@ impl ColumnOptimizer for ThresholdOptimizer {
         }
 
         // From all candidates, pick the absolute best one.
-        let ((best_candidate, best_compression), min_size) = final_candidates
+        final_candidates
             .into_iter()
             .min_by_key(|&(_, size)| size)
-            .unwrap(); // Safe due to the push above
-
-        Ok(ColumnOptimizationResult {
-            all_results,
-            best_candidate,
-            best_compression,
-            min_size,
-        })
+            .unwrap() // Safe due to the push above
     }
 }
 
@@ -218,45 +214,15 @@ impl ColumnOptimizer for LightweightOptimizer {
         "LightweightOptimizer"
     }
 
-    fn find_best_config(
+    fn choose(
         &self,
-        _rg_idx: usize,
-        field: &Field,
-        column_array: &ArrayRef,
-        candidates: &[Candidate],
+        _field: &Field,
+        all_results: &ColumnSizes,
         compressions_to_test: &[Compression],
-        page_row_limit: Option<usize>,
-    ) -> Result<ColumnOptimizationResult> {
+    ) -> ((Candidate, Compression), usize) {
         // The filtering of compressions happens before this function is called.
         // Therefore, its implementation is identical to the BruteForceOptimizer.
-        let all_results = enumerate_all_combinations(
-            field,
-            column_array,
-            candidates,
-            compressions_to_test,
-            page_row_limit,
-        )?;
-
-        let ((best_candidate, best_compression), min_size) = all_results
-            .iter()
-            .flat_map(|(candidate, sizes)| {
-                sizes.iter().map(move |(disc, size)| {
-                    let compression = *compressions_to_test
-                        .iter()
-                        .find(|c| std::mem::discriminant(*c) == *disc)
-                        .unwrap();
-                    ((*candidate, compression), *size)
-                })
-            })
-            .min_by_key(|&(_, size)| size)
-            .unwrap_or(((Candidate::Plain, Compression::UNCOMPRESSED), usize::MAX));
-
-        Ok(ColumnOptimizationResult {
-            all_results,
-            best_candidate,
-            best_compression,
-            min_size,
-        })
+        smallest(all_results, compressions_to_test)
     }
 }
 
