@@ -1,7 +1,7 @@
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::ArrayRef;
 use arrow_schema::{Field, Schema};
 use parquet::{
-    arrow::arrow_writer::ArrowWriter,
+    arrow::arrow_writer::{compute_leaves, ArrowColumnChunk, ArrowWriter},
     basic::{Compression, Encoding},
     errors::Result,
     file::properties::WriterProperties,
@@ -12,7 +12,7 @@ use std::{collections::HashMap, mem::Discriminant, sync::Arc};
 
 /// The results of analyzing a single column for the best encoding/compression.
 pub struct ColumnOptimizationResult {
-    /// All combinations of encoding and compression and their estimated sizes.
+    /// All combinations of encoding and compression and the size of their column chunk.
     pub all_results: Vec<(Encoding, HashMap<Discriminant<Compression>, usize>)>,
     pub best_encoding: Encoding,
     pub best_compression: Compression,
@@ -285,19 +285,25 @@ fn enumerate_all_combinations(
     Ok(results)
 }
 
+/// The bytes of the column in the file: its column chunk, without footer or indexes.
 fn estimate_column_chunk_size(
     field: &Field,
     column_array: &ArrayRef,
     encoding: Encoding,
     compression: Compression,
 ) -> Result<usize> {
-    // Clone data to be moved into the panic-catching closure.
-    // This is necessary because `catch_unwind` requires the closure to own its data
-    // to be considered safe to run after a potential panic.
-    let field_clone = field.clone();
-    let column_array_clone = column_array.clone();
-    let schema = Arc::new(Schema::new(vec![field_clone]));
-    let column_path = ColumnPath::from(schema.field(0).name().as_str());
+    let chunks = encode_column(field, column_array, encoding, compression)?;
+    Ok(chunks.iter().map(|c| c.close().metadata.compressed_size() as usize).sum())
+}
+
+/// Writes a column with one encoding and compression into column chunks, one per leaf.
+fn encode_column(
+    field: &Field,
+    column_array: &ArrayRef,
+    encoding: Encoding,
+    compression: Compression,
+) -> Result<Vec<ArrowColumnChunk>> {
+    let column_path = ColumnPath::from(field.name().as_str());
 
     let mut props_builder = WriterProperties::builder();
     if encoding == Encoding::RLE_DICTIONARY {
@@ -311,16 +317,14 @@ fn estimate_column_chunk_size(
     }
 
     props_builder = props_builder.set_column_compression(column_path, compression);
-    let props = props_builder.build();
 
-    let mut buffer = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buffer, schema.clone(), Some(props))?;
-    let batch_to_write =
-        RecordBatch::try_from_iter(vec![(schema.field(0).name().as_str(), column_array_clone)])?;
-
-    // The write and close calls can panic with unsupported codecs.
-    writer.write(&batch_to_write)?;
-    writer.close()?;
-
-    Ok(buffer.len())
+    // Column writers come from a file writer, which gives them their properties.
+    let schema = Arc::new(Schema::new(vec![field.clone()]));
+    let (_, factory) = ArrowWriter::try_new(std::io::sink(), schema, Some(props_builder.build()))?
+        .into_serialized_writer()?;
+    let mut writers = factory.create_column_writers(0)?;
+    for (writer, leaf) in writers.iter_mut().zip(compute_leaves(field, column_array)?) {
+        writer.write(&leaf)?;
+    }
+    writers.into_iter().map(|w| w.close()).collect()
 }
