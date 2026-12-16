@@ -1,7 +1,7 @@
 //! The encoding configurations a column can be written with.
 
 use parquet::{
-    basic::{Encoding, Type},
+    basic::{Compression, Encoding, Type},
     file::properties::{WriterPropertiesBuilder, WriterVersion},
     schema::types::SchemaDescriptor,
 };
@@ -75,6 +75,30 @@ impl Candidate {
         }
     }
 
+    /// The size a dictionary may reach before the rest of the chunk is
+    /// written without it. `None` without a dictionary.
+    fn dictionary_limit(self) -> Option<usize> {
+        match self {
+            Candidate::Plain | Candidate::Enc1 | Candidate::Enc2 => None,
+            Candidate::DictBig => Some(1 << 30),
+            _ => Some(1 << 20),
+        }
+    }
+
+    /// What decides the size of a column of a physical type. Two candidates
+    /// with the same key write column chunks of the same size, so one of them
+    /// is enough to measure.
+    pub fn size_key(self, physical_type: Type, compression: Compression) -> impl PartialEq {
+        let encoding = match self.encoding(physical_type) {
+            // BYTE_STREAM_SPLIT only reorders the bytes of PLAIN.
+            Some(Encoding::BYTE_STREAM_SPLIT) if compression == Compression::UNCOMPRESSED => {
+                Some(Encoding::PLAIN)
+            }
+            encoding => encoding,
+        };
+        (self == Candidate::V1, self.dictionary_limit(), encoding)
+    }
+
     /// Sets the writer properties to write `columns` this way.
     pub fn apply(
         self,
@@ -84,12 +108,9 @@ impl Candidate {
         if self != Candidate::V1 {
             builder = builder.set_writer_version(WriterVersion::PARQUET_2_0);
         }
-        builder = match self {
-            Candidate::Plain | Candidate::Enc1 | Candidate::Enc2 => {
-                builder.set_dictionary_enabled(false)
-            }
-            Candidate::DictBig => builder.set_dictionary_page_size_limit(1 << 30),
-            _ => builder,
+        builder = match self.dictionary_limit() {
+            Some(limit) => builder.set_dictionary_page_size_limit(limit),
+            None => builder.set_dictionary_enabled(false),
         };
         for column in columns.columns() {
             if let Some(encoding) = self.encoding(column.physical_type()) {
@@ -129,5 +150,22 @@ mod tests {
         }
         assert_eq!(" V2Alp".parse(), Ok(Candidate::V2Alp));
         assert!("v3".parse::<Candidate>().is_err());
+    }
+
+    #[test]
+    fn candidates_of_the_same_size() {
+        use Candidate::*;
+        let none = Compression::UNCOMPRESSED;
+        let same = |a: Candidate, b: Candidate, t, c| a.size_key(t, c) == b.size_key(t, c);
+        // ALP is only for floating point.
+        assert!(same(V2, V2Alp, Type::INT64, none));
+        assert!(!same(V2, V2Alp, Type::DOUBLE, none));
+        // The dictionaries differ in their limit.
+        assert!(!same(V2Alp, DictBig, Type::INT64, none));
+        // BYTE_STREAM_SPLIT has the size of PLAIN until it is compressed.
+        assert!(same(Plain, Enc2, Type::INT32, none));
+        assert!(!same(Plain, Enc2, Type::INT32, Compression::SNAPPY));
+        assert!(!same(Plain, Enc2, Type::BYTE_ARRAY, none));
+        assert!(!same(V1, V2, Type::INT32, none));
     }
 }

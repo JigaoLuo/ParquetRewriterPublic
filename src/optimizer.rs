@@ -236,11 +236,28 @@ fn enumerate_all_combinations(
     compressions_to_test: &[Compression],
     page_row_limit: Option<usize>,
 ) -> Result<Vec<(Candidate, HashMap<Discriminant<Compression>, usize>)>> {
-    let results: Vec<_> = candidates
+    // Candidates that write this column the same way are measured once: the
+    // later one takes the size of the earlier one, its twin.
+    let schema = Schema::new(vec![field.clone()]);
+    let columns = ArrowSchemaConverter::new().convert(&schema)?;
+    let twin = |i: usize, compression: Compression| {
+        let physical_type = match columns.columns() {
+            [column] => column.physical_type(),
+            _ => return None,
+        };
+        let key = |c: Candidate| c.size_key(physical_type, compression);
+        (0..i).find(|&j| key(candidates[j]) == key(candidates[i]))
+    };
+
+    let mut results: Vec<_> = candidates
             .into_par_iter()
-            .map(|&candidate| {
+            .enumerate()
+            .map(|(i, &candidate)| {
                 let mut compression_sizes = HashMap::new();
                 for &compression in compressions_to_test {
+                    if twin(i, compression).is_some() {
+                        continue;
+                    }
                     match estimate_column_chunk_size(field, column_array, candidate, compression, page_row_limit) {
                         Ok(size) => {
                             compression_sizes.insert(std::mem::discriminant(&compression), size);
@@ -259,6 +276,16 @@ fn enumerate_all_combinations(
                 (candidate, compression_sizes)
             })
             .collect();
+
+    for i in 0..results.len() {
+        for &compression in compressions_to_test {
+            let key = std::mem::discriminant(&compression);
+            let size = twin(i, compression).and_then(|j| results[j].1.get(&key).copied());
+            if let Some(size) = size {
+                results[i].1.insert(key, size);
+            }
+        }
+    }
     Ok(results)
 }
 
