@@ -292,16 +292,18 @@ fn estimate_column_chunk_size(
     encoding: Encoding,
     compression: Compression,
 ) -> Result<usize> {
-    let chunks = encode_column(field, column_array, encoding, compression)?;
+    let chunks = encode_column(field, column_array, encoding, compression, None)?;
     Ok(chunks.iter().map(|c| c.close().metadata.compressed_size() as usize).sum())
 }
 
 /// Writes a column with one encoding and compression into column chunks, one per leaf.
-fn encode_column(
+/// The size of a combination and the output file both come from here.
+pub fn encode_column(
     field: &Field,
     column_array: &ArrayRef,
     encoding: Encoding,
     compression: Compression,
+    page_row_limit: Option<usize>,
 ) -> Result<Vec<ArrowColumnChunk>> {
     let column_path = ColumnPath::from(field.name().as_str());
 
@@ -317,6 +319,12 @@ fn encode_column(
     }
 
     props_builder = props_builder.set_column_compression(column_path, compression);
+    if let Some(limit) = page_row_limit {
+        // --page-count: only the row count ends a page.
+        props_builder = props_builder
+            .set_data_page_row_count_limit(limit)
+            .set_data_page_size_limit(usize::MAX);
+    }
 
     // Column writers come from a file writer, which gives them their properties.
     let schema = Arc::new(Schema::new(vec![field.clone()]));
