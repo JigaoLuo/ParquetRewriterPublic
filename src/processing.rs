@@ -70,7 +70,7 @@ pub enum RowPartitioningStrategy {
 // ! 1. Determine Row Grouping Strategy
 
 /// A plan for reading the data for a new, remapped row group.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RowGroupPlan {
     /// The index of the new row group.
     pub new_rg_idx: usize,
@@ -398,13 +398,22 @@ pub fn generate_recipes_from_plan(
     let mut reports = Vec::with_capacity(rg_plans.len());
 
     // --select column: measure all row groups, then choose once for each column.
-    let file_configs = match args.select {
-        Select::Chunk => None,
-        Select::Column => {
-            info!("Measuring all row groups to choose for each column...");
+    // --sample-row-groups: measure only some of them.
+    let file_configs = match (args.select, args.sample_row_groups) {
+        (Select::Chunk, None) => None,
+        (_, sample) => {
+            let measured: Vec<_> = sample_indices(rg_plans.len(), sample.unwrap_or(0))
+                .into_iter()
+                .map(|i| rg_plans[i].clone())
+                .collect();
+            info!(
+                "Measuring {} of {} row groups to choose for each column...",
+                measured.len(),
+                rg_plans.len()
+            );
             for_each_row_group(
                 args,
-                &rg_plans,
+                &measured,
                 is_remapping,
                 |plan, batch| {
                     let (_, report) = find_best_column_configs(
@@ -456,6 +465,15 @@ pub fn generate_recipes_from_plan(
     )?;
 
     Ok(reports)
+}
+
+/// The `k` row groups that are measured out of `n`: the middle one of each of
+/// `k` equal parts of the file. All of them if `k` is 0 or not less than `n`.
+fn sample_indices(n: usize, k: usize) -> Vec<usize> {
+    if k == 0 || k >= n {
+        return (0..n).collect();
+    }
+    (0..k).map(|i| (2 * i + 1) * n / (2 * k)).collect()
 }
 
 /// Chooses one configuration for each column of the file, from the sizes of
@@ -783,4 +801,20 @@ pub fn create_rg_recipe(
         .collect();
 
     Ok((RowGroupRecipe { rg_idx, chunks }, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_spread_over_the_row_groups() {
+        assert_eq!(sample_indices(10, 1), vec![5]);
+        assert_eq!(sample_indices(10, 2), vec![2, 7]);
+        assert_eq!(sample_indices(10, 4), vec![1, 3, 6, 8]);
+        assert_eq!(sample_indices(10, 10), (0..10).collect::<Vec<_>>());
+        assert_eq!(sample_indices(10, 0), (0..10).collect::<Vec<_>>());
+        assert_eq!(sample_indices(3, 8), vec![0, 1, 2]);
+        assert!(sample_indices(0, 3).is_empty());
+    }
 }

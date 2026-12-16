@@ -119,6 +119,11 @@ pub struct Args {
     /// Whether a candidate is chosen for each column chunk or once for each column.
     #[clap(long, value_enum, default_value = "chunk")]
     pub select: Select,
+
+    /// Choose for each column from K row groups spread over the file, instead
+    /// of measuring all of them. Implies `--select column`.
+    #[clap(long, value_name = "K")]
+    pub sample_row_groups: Option<usize>,
 }
 
 /// A wrapper for `parquet::basic::Compression` to make it hashable for deduplication.
