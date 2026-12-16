@@ -16,6 +16,7 @@ cargo run --release -- --input <FILE> --output <FILE> [OPTIONS]
 - `--input`, `--output`: Paths to source and destination files.
 - `--page-count <N>`: Target pages per row group (Default: `0` [auto]).
 - `--row-group-precise-row-count <N>`: Target exact rows per group.
+- `--parallel-row-groups <N>`: Row groups encoded at the same time and held in memory (Default: `8`).
 - `--compression <STRATEGY>`: `lightweight` (default), `optimal`, or specific codecs.
 - `--candidates <LIST>`: The encoding candidates to choose from (Default: all seven).
 - `--optimizer <STRATEGY>`: `brute-force` (default) minimizes column chunk size. `threshold` skips compression unless space savings exceed a user-defined percentage.

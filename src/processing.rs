@@ -359,7 +359,8 @@ pub struct RowGroupRecipe {
 }
 
 /// Takes row group plans and processes them in parallel to produce optimized
-/// row group recipes and reports.
+/// row group recipes and reports. The recipes go to `write` in the order of
+/// the file, `--parallel-row-groups` at a time.
 pub fn generate_recipes_from_plan(
     args: &Args,
     rg_plans_option: Option<Vec<RowGroupPlan>>,
@@ -367,7 +368,8 @@ pub fn generate_recipes_from_plan(
     arrow_schema: &Schema,
     compressions_to_test: &[Compression],
     optimizer: &(dyn ColumnOptimizer + Send + Sync),
-) -> Result<(Vec<RowGroupRecipe>, Vec<RowGroupReport>)> {
+    mut write: impl FnMut(RowGroupRecipe) -> Result<()>,
+) -> Result<Vec<RowGroupReport>> {
     // Create a plan for how to construct the new row groups.
     // If no remapping is specified (rg_plans_option is None), create a 1-to-1 mapping.
     let (rg_plans, is_remapping) = if let Some(plans) = rg_plans_option {
@@ -394,70 +396,74 @@ pub fn generate_recipes_from_plan(
     };
 
     info!("Beginning creating row group recipes in parallel...");
-    let results: Vec<_> = rg_plans
-        .into_par_iter()
-        .map(|plan| {
-            let input_file_path = std::path::PathBuf::from(&args.input);
+    let mut reports = Vec::with_capacity(rg_plans.len());
+    for window in rg_plans.chunks(args.parallel_row_groups.max(1)) {
+        let results = window
+            .par_iter()
+            .map(|plan| {
+                let input_file_path = std::path::PathBuf::from(&args.input);
 
-            trace!(
-                "Reading batches for new row group {}...",
-                plan.new_rg_idx
-            );
+                trace!(
+                    "Reading batches for new row group {}...",
+                    plan.new_rg_idx
+                );
 
-            let batch = if is_remapping && plan.selection.selects_any() {
-                read_batch_in_parallel_chunks(
-                    &input_file_path,
-                    &plan.original_rg_indices,
-                    &plan.selection,
-                )?
-            } else {
-                let input_file = File::open(&input_file_path)?;
-                let mut builder = ParquetRecordBatchReaderBuilder::try_new(input_file)?
-                    .with_row_groups(plan.original_rg_indices);
+                let batch = if is_remapping && plan.selection.selects_any() {
+                    read_batch_in_parallel_chunks(
+                        &input_file_path,
+                        &plan.original_rg_indices,
+                        &plan.selection,
+                    )?
+                } else {
+                    let input_file = File::open(&input_file_path)?;
+                    let mut builder = ParquetRecordBatchReaderBuilder::try_new(input_file)?
+                        .with_row_groups(plan.original_rg_indices.clone());
 
-                if is_remapping {
-                    builder = builder.with_row_selection(plan.selection.clone());
-                }
+                    if is_remapping {
+                        builder = builder.with_row_selection(plan.selection.clone());
+                    }
 
-                let reader = builder.build()?;
-                reader
-                    .map(|res| res.expect("Failed to read record batch during remapping"))
-                    .reduce(|a, b| {
-                        arrow::compute::concat_batches(&a.schema(), [&a, &b])
-                            .expect("Failed to concatenate batches")
-                    })
-                    .ok_or_else(|| {
-                        parquet::errors::ParquetError::General(format!(
-                            "No record batches found for new row group {}",
-                            plan.new_rg_idx
-                        ))
-                    })?
-            };
+                    let reader = builder.build()?;
+                    reader
+                        .map(|res| res.expect("Failed to read record batch during remapping"))
+                        .reduce(|a, b| {
+                            arrow::compute::concat_batches(&a.schema(), [&a, &b])
+                                .expect("Failed to concatenate batches")
+                        })
+                        .ok_or_else(|| {
+                            parquet::errors::ParquetError::General(format!(
+                                "No record batches found for new row group {}",
+                                plan.new_rg_idx
+                            ))
+                        })?
+                };
 
-            trace!(
-                "Finished reading data for new row group {}.",
-                plan.new_rg_idx
-            );
+                trace!(
+                    "Finished reading data for new row group {}.",
+                    plan.new_rg_idx
+                );
 
-            create_rg_recipe(
-                plan.new_rg_idx,
-                batch,
-                args.page_count,
-                &plan.column_metadatas,
-                arrow_schema,
-                compressions_to_test,
-                optimizer,
-                &args.candidates,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
+                create_rg_recipe(
+                    plan.new_rg_idx,
+                    batch,
+                    args.page_count,
+                    &plan.column_metadatas,
+                    arrow_schema,
+                    compressions_to_test,
+                    optimizer,
+                    &args.candidates,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-    let (mut rd_recipes, mut reports): (Vec<_>, Vec<_>) = results.into_iter().unzip();
-    // Sort results to ensure original row group order
-    rd_recipes.sort_by_key(|r| r.rg_idx);
-    reports.sort_by_key(|r| r.rg_idx);
+        // The results are in the order of the plans.
+        for (rd_recipe, report) in results {
+            write(rd_recipe)?;
+            reports.push(report);
+        }
+    }
 
-    Ok((rd_recipes, reports))
+    Ok(reports)
 }
 
 /// Reads a RecordBatch from a Parquet file by breaking a large selection into

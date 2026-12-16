@@ -38,6 +38,11 @@ pub struct Args {
     #[clap(long, default_value = "0")]
     pub page_count: usize,
 
+    /// Row groups that are encoded at the same time. They are held in memory
+    /// until they are written, in the order of the file.
+    #[clap(long, default_value = "8", value_name = "N")]
+    pub parallel_row_groups: usize,
+
     /// Target number of row groups in the output file. Mutually exclusive with --row-group-size and --row-group-precise-row-count.
     #[clap(long)]
     pub row_group_count: Option<usize>,

@@ -62,21 +62,43 @@ fn main() -> Result<()> {
         &compressions_to_test,
     )?;
 
-    // === 2. Parallel Processing of Row Groups ===
-    let parallel_start = Instant::now();
-    let (mut rd_recipes, reports) = generate_recipes_from_plan(
+    // === 2. Parallel Processing of Row Groups, Sequential Writing ===
+    let parquet_schema = ArrowSchemaConverter::new().convert(&arrow_schema)?;
+    let output_file = File::create(&output_path)?;
+    let base_props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .build();
+    let root_schema = parquet_schema.root_schema_ptr();
+    let mut writer = SerializedFileWriter::new(output_file, root_schema, Arc::new(base_props))?;
+
+    info!("Writing optimized Parquet file...");
+    let processing_start = Instant::now();
+    let mut total_write_time = Duration::ZERO;
+    let reports = generate_recipes_from_plan(
         &args,
         rg_plans_option,
         &file_metadata,
         &arrow_schema,
         &compressions_to_test,
         optimizer.as_ref(),
+        |rd_recipe| {
+            trace!("Writing row group {}...", rd_recipe.rg_idx);
+            let write_start = Instant::now();
+            let mut row_group_writer = writer.next_row_group()?;
+            // The chunks were written when their configuration was chosen.
+            for chunk in rd_recipe.chunks {
+                chunk.append_to_row_group(&mut row_group_writer)?;
+            }
+
+            row_group_writer.close()?;
+            total_write_time += write_start.elapsed();
+            Ok(())
+        },
     )?;
-    let parallel_time = parallel_start.elapsed();
-    info!(
-        "Finished row group recipes creation in {:.2?}.",
-        parallel_time
-    );
+    let parallel_time = processing_start.elapsed() - total_write_time;
+    info!("Finished writing optimized Parquet file.");
+
+    writer.close()?;
 
     // === 3. Report Generation ===
     let report_generator = ReportGenerator::new(&reports, &compressions_to_test);
@@ -88,32 +110,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // === 4. Sequential Writing ===
-    let mut total_write_time = Duration::ZERO;
-    let parquet_schema = ArrowSchemaConverter::new().convert(&arrow_schema)?;
-    let output_file = File::create(&output_path)?;
-    let base_props = WriterProperties::builder()
-        .set_writer_version(WriterVersion::PARQUET_2_0)
-        .build();
-    let root_schema = parquet_schema.root_schema_ptr();
-    let mut writer = SerializedFileWriter::new(output_file, root_schema, Arc::new(base_props))?;
-
-    info!("Writing optimized Parquet file...");
-    for rd_recipe in rd_recipes.iter_mut() {
-        trace!("Writing row group {}...", rd_recipe.rg_idx);
-        let write_start = Instant::now();
-        let mut row_group_writer = writer.next_row_group()?;
-        // The chunks were written when their configuration was chosen.
-        for chunk in rd_recipe.chunks.drain(..) {
-            chunk.append_to_row_group(&mut row_group_writer)?;
-        }
-
-        row_group_writer.close()?;
-        total_write_time += write_start.elapsed();
-    }
-    info!("Finished writing optimized Parquet file.");
-
-    writer.close()?;
     let total_program_time = program_start.elapsed();
 
     // --- Print Performance Summary ---
@@ -122,7 +118,7 @@ fn main() -> Result<()> {
     info!("Total write time: {:.2?}", total_write_time);
     info!("---------------------------------");
     info!("Total program time: {:.2?}", total_program_time);
-    info!("Total row groups processed: {}", rd_recipes.len());
+    info!("Total row groups processed: {}", reports.len());
     info!("Best effort Page count per row group: {}", args.page_count);
     info!("---------------------------------");
     // Get file sizes directly from the filesystem metadata
