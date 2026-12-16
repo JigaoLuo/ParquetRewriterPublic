@@ -1,15 +1,15 @@
 use crate::{
     candidates::Candidate,
     cli::{parse_size_string, Args, Select},
-    optimizer::{encode_column, ColumnOptimizer},
+    optimizer::{encode_column, ColumnOptimizer, WRITE_BATCH_ROWS},
     reporting::RowGroupReport,
 };
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::Schema;
 use log::{info, trace};
 use parquet::{
     arrow::{
-        arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector},
+        arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection},
         arrow_writer::ArrowColumnChunk,
     },
     basic::Compression,
@@ -17,7 +17,7 @@ use parquet::{
     file::metadata::{ColumnChunkMetaData, ParquetMetaData},
 };
 use rayon::prelude::*;
-use std::{collections::HashMap, fs::File, path::Path};
+use std::{collections::HashMap, fs::File};
 
 
 /// Holds the optimal configuration for a single column.
@@ -195,7 +195,7 @@ fn determine_row_group_count(
                     let field = arrow_schema.field(col_idx);
                     let optim_result = optimizer.find_best_config(
                         field,
-                        col_array,
+                        std::slice::from_ref(col_array),
                         &args.candidates,
                         compressions_to_test,
                         None,
@@ -415,16 +415,16 @@ pub fn generate_recipes_from_plan(
                 args,
                 &measured,
                 is_remapping,
-                |plan, batch| {
+                |plan, batches| {
                     let (_, report) = find_best_column_configs(
                         plan.new_rg_idx,
-                        &batch,
+                        &batches,
                         &plan.column_metadatas,
                         arrow_schema,
                         compressions_to_test,
                         optimizer,
                         &args.candidates,
-                        calculate_page_row_limit(batch.num_rows(), args.page_count),
+                        calculate_page_row_limit(num_rows(&batches), args.page_count),
                     )?;
                     Ok(report)
                 },
@@ -442,10 +442,10 @@ pub fn generate_recipes_from_plan(
         args,
         &rg_plans,
         is_remapping,
-        |plan, batch| {
+        |plan, batches| {
             create_rg_recipe(
                 plan.new_rg_idx,
-                batch,
+                batches,
                 args.page_count,
                 &plan.column_metadatas,
                 arrow_schema,
@@ -516,7 +516,7 @@ fn for_each_row_group<T: Send>(
     args: &Args,
     rg_plans: &[RowGroupPlan],
     is_remapping: bool,
-    process: impl Fn(&RowGroupPlan, RecordBatch) -> Result<T> + Sync,
+    process: impl Fn(&RowGroupPlan, Vec<RecordBatch>) -> Result<T> + Sync,
     mut sink: impl FnMut(T) -> Result<()>,
 ) -> Result<()> {
     for window in rg_plans.chunks(args.parallel_row_groups.max(1)) {
@@ -530,42 +530,29 @@ fn for_each_row_group<T: Send>(
                     plan.new_rg_idx
                 );
 
-                let batch = if is_remapping && plan.selection.selects_any() {
-                    read_batch_in_parallel_chunks(
-                        &input_file_path,
-                        &plan.original_rg_indices,
-                        &plan.selection,
-                    )?
-                } else {
-                    let input_file = File::open(&input_file_path)?;
-                    let mut builder = ParquetRecordBatchReaderBuilder::try_new(input_file)?
-                        .with_row_groups(plan.original_rg_indices.clone());
-
-                    if is_remapping {
-                        builder = builder.with_row_selection(plan.selection.clone());
-                    }
-
-                    let reader = builder.build()?;
-                    reader
-                        .map(|res| res.expect("Failed to read record batch during remapping"))
-                        .reduce(|a, b| {
-                            arrow::compute::concat_batches(&a.schema(), [&a, &b])
-                                .expect("Failed to concatenate batches")
-                        })
-                        .ok_or_else(|| {
-                            parquet::errors::ParquetError::General(format!(
-                                "No record batches found for new row group {}",
-                                plan.new_rg_idx
-                            ))
-                        })?
-                };
+                // The batches stay as the reader gives them: they are the
+                // write calls of the columns.
+                let input_file = File::open(&input_file_path)?;
+                let mut builder = ParquetRecordBatchReaderBuilder::try_new(input_file)?
+                    .with_row_groups(plan.original_rg_indices.clone())
+                    .with_batch_size(WRITE_BATCH_ROWS);
+                if is_remapping {
+                    builder = builder.with_row_selection(plan.selection.clone());
+                }
+                let batches = builder.build()?.collect::<std::result::Result<Vec<_>, _>>()?;
+                if batches.is_empty() {
+                    return Err(parquet::errors::ParquetError::General(format!(
+                        "No record batches found for new row group {}",
+                        plan.new_rg_idx
+                    )));
+                }
 
                 trace!(
                     "Finished reading data for new row group {}.",
                     plan.new_rg_idx
                 );
 
-                process(plan, batch)
+                process(plan, batches)
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -578,86 +565,14 @@ fn for_each_row_group<T: Send>(
     Ok(())
 }
 
-/// Reads a RecordBatch from a Parquet file by breaking a large selection into
-/// smaller chunks and reading them in parallel.
-///
-/// This is useful when a `RowGroupPlan` requires reading a large, non-contiguous
-/// number of rows that can be processed independently.
-fn read_batch_in_parallel_chunks(
-    input_path: &Path,
-    original_rg_indices: &[usize],
-    selection: &RowSelection,
-) -> Result<RecordBatch> {
-    const CHUNK_SIZE: usize = 100_000;
-    let total_rows_to_select = selection.row_count();
+/// The rows of a row group, read as batches.
+fn num_rows(batches: &[RecordBatch]) -> usize {
+    batches.iter().map(|batch| batch.num_rows()).sum()
+}
 
-    if total_rows_to_select == 0 {
-        return Err(parquet::errors::ParquetError::General(
-            "Cannot read batch with an empty selection.".to_string(),
-        ));
-    }
-
-    // 1. Create a vector of chunk-specific RowSelections.
-    let mut chunk_selections = Vec::new();
-    let mut offset = 0;
-    while offset < total_rows_to_select {
-        let current_chunk_size = (total_rows_to_select - offset).min(CHUNK_SIZE);
-
-        // Create a "mask" to select only this chunk from the master selection.
-        let mask_selectors = vec![
-            RowSelector::skip(offset),
-            RowSelector::select(current_chunk_size),
-            RowSelector::skip(total_rows_to_select - offset - current_chunk_size),
-        ];
-        let mask_selection: RowSelection = mask_selectors.into();
-
-        // Apply the mask to the master selection to get the final selection for this chunk.
-        let chunk_selection = selection.and_then(&mask_selection);
-        chunk_selections.push(chunk_selection);
-
-        offset += current_chunk_size;
-    }
-
-    // 2. Read each chunk's RecordBatch in parallel using Rayon.
-    let batches: Vec<_> = chunk_selections
-        .into_par_iter()
-        .map(|chunk_sel| {
-            let file = File::open(input_path)?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file)?
-                .with_row_groups(original_rg_indices.to_vec())
-                .with_row_selection(chunk_sel);
-
-            let reader = builder.build()?;
-            // Each chunk might produce multiple batches, so we concatenate them.
-            let batch = reader
-                .map(|res| res.expect("Failed to read record batch in chunk"))
-                .reduce(|a, b| {
-                    arrow::compute::concat_batches(&a.schema(), [&a, &b])
-                        .expect("Failed to concatenate batches in chunk")
-                })
-                .ok_or_else(|| {
-                    parquet::errors::ParquetError::General(
-                        "No record batches found in chunk".to_string(),
-                    )
-                })?;
-            Ok(Some(batch))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    // Filter out any None results and get a Vec of RecordBatches.
-    let non_empty_batches: Vec<_> = batches.into_iter().flatten().collect();
-
-    if non_empty_batches.is_empty() {
-        return Err(parquet::errors::ParquetError::General(
-            "Parallel chunk read resulted in no data.".to_string(),
-        ));
-    }
-
-    // 3. Merge the collected RecordBatches into a single one.
-    let schema = non_empty_batches[0].schema();
-    let batch_refs: Vec<_> = non_empty_batches.iter().collect();
-    arrow::compute::concat_batches(&schema, batch_refs)
-        .map_err(|e| parquet::errors::ParquetError::ArrowError(e.to_string()))
+/// A column of a row group, as its batches.
+fn column_batches(batches: &[RecordBatch], col_idx: usize) -> Vec<ArrayRef> {
+    batches.iter().map(|batch| batch.column(col_idx).clone()).collect()
 }
 
 /// Finds the optimal candidate and compression for each column in a record batch.
@@ -670,7 +585,7 @@ fn read_batch_in_parallel_chunks(
 /// - A `RowGroupReport` detailing the analysis for this row group.
 fn find_best_column_configs(
     rg_idx: usize,
-    batch: &RecordBatch,
+    batches: &[RecordBatch],
     column_metadatas: &[ColumnChunkMetaData],
     arrow_schema: &Schema,
     compressions_to_test: &[Compression],
@@ -682,10 +597,13 @@ fn find_best_column_configs(
 
     log::trace!("Starting optimization for row group {}", rg_idx);
     // Combine data sources for parallel processing.
+    let columns: Vec<_> = (0..arrow_schema.fields().len())
+        .map(|col_idx| column_batches(batches, col_idx))
+        .collect();
     let columns_to_process: Vec<_> = column_metadatas
         .iter()
         .zip(arrow_schema.fields().iter())
-        .zip(batch.columns().iter())
+        .zip(columns.iter())
         .enumerate()
         .collect();
     log::trace!(
@@ -755,7 +673,7 @@ fn calculate_page_row_limit(
 /// and returns the column chunks written with it.
 pub fn create_rg_recipe(
     rg_idx: usize,
-    batch: RecordBatch,
+    batches: Vec<RecordBatch>,
     page_count: usize,
     column_metadatas: &[ColumnChunkMetaData],
     arrow_schema: &Schema,
@@ -764,7 +682,7 @@ pub fn create_rg_recipe(
     candidates: &[Candidate],
     file_configs: Option<&[ColumnConfig]>,
 ) -> Result<(RowGroupRecipe, RowGroupReport)> {
-    let page_row_limit = calculate_page_row_limit(batch.num_rows(), page_count);
+    let page_row_limit = calculate_page_row_limit(num_rows(&batches), page_count);
 
     // --- Find Best Configurations ---
     let (best_configs, report) = match file_configs {
@@ -772,7 +690,7 @@ pub fn create_rg_recipe(
         Some(configs) => (configs.to_vec(), RowGroupReport::new(rg_idx)),
         None => find_best_column_configs(
             rg_idx,
-            &batch,
+            &batches,
             column_metadatas,
             arrow_schema,
             compressions_to_test,
@@ -789,7 +707,7 @@ pub fn create_rg_recipe(
         .map(|(col_idx, config)| {
             encode_column(
                 arrow_schema.field(col_idx),
-                batch.column(col_idx),
+                &column_batches(&batches, col_idx),
                 config.candidate,
                 config.compression,
                 page_row_limit,

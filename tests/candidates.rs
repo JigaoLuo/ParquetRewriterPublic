@@ -8,7 +8,7 @@ use parquet::{
     basic::Compression,
     file::properties::WriterProperties,
 };
-use parquet_column_grained_rewriter::{encode_column, Candidate};
+use parquet_column_grained_rewriter::{encode_column, Candidate, WRITE_BATCH_ROWS};
 use std::sync::Arc;
 
 const ROWS: usize = 150_000;
@@ -50,7 +50,7 @@ fn columns() -> Vec<(Field, ArrayRef)> {
 fn every_candidate_writes_every_type() {
     for (field, array) in columns() {
         for candidate in Candidate::ALL {
-            let chunks = encode_column(&field, &array, candidate, Compression::UNCOMPRESSED, None)
+            let chunks = encode_column(&field, &[array.clone()], candidate, Compression::UNCOMPRESSED, None)
                 .unwrap_or_else(|e| panic!("{candidate} on {}: {e}", field.name()));
             assert_eq!(chunks.len(), 1);
             let metadata = &chunks[0].close().metadata;
@@ -61,7 +61,7 @@ fn every_candidate_writes_every_type() {
 }
 
 /// The size of a column is the size `ArrowWriter` gives it in a file that is
-/// written in batches of 65,536 rows.
+/// written from the same batches.
 #[test]
 fn chunk_has_the_size_arrow_writer_writes() {
     for (field, array) in columns() {
@@ -71,14 +71,19 @@ fn chunk_has_the_size_arrow_writer_writes() {
             let props = candidate.apply(WriterProperties::builder(), &descr).build();
             let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props)).unwrap();
             let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()]).unwrap();
-            for offset in (0..ROWS).step_by(65_536) {
-                writer.write(&batch.slice(offset, 65_536.min(ROWS - offset))).unwrap();
+            let batches: Vec<_> = (0..ROWS)
+                .step_by(WRITE_BATCH_ROWS)
+                .map(|offset| batch.slice(offset, WRITE_BATCH_ROWS.min(ROWS - offset)))
+                .collect();
+            for batch in &batches {
+                writer.write(batch).unwrap();
             }
             let file = writer.close().unwrap();
             let expected = file.row_group(0).column(0).compressed_size();
 
+            let column: Vec<_> = batches.iter().map(|batch| batch.column(0).clone()).collect();
             let chunks =
-                encode_column(&field, &array, candidate, Compression::UNCOMPRESSED, None).unwrap();
+                encode_column(&field, &column, candidate, Compression::UNCOMPRESSED, None).unwrap();
             let size = chunks[0].close().metadata.compressed_size();
             assert_eq!(size, expected, "{candidate} on {}", field.name());
         }

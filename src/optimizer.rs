@@ -42,14 +42,14 @@ pub trait ColumnOptimizer {
     fn find_best_config(
         &self,
         field: &Field,
-        column_array: &ArrayRef,
+        column_batches: &[ArrayRef],
         candidates: &[Candidate],
         compressions_to_test: &[Compression],
         page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
         let all_results = enumerate_all_combinations(
             field,
-            column_array,
+            column_batches,
             candidates,
             compressions_to_test,
             page_row_limit,
@@ -231,7 +231,7 @@ impl ColumnOptimizer for LightweightOptimizer {
 /// This can be reused by different `ColumnOptimizer` implementations.
 fn enumerate_all_combinations(
     field: &Field,
-    column_array: &ArrayRef,
+    column_batches: &[ArrayRef],
     candidates: &[Candidate],
     compressions_to_test: &[Compression],
     page_row_limit: Option<usize>,
@@ -258,7 +258,7 @@ fn enumerate_all_combinations(
                     if twin(i, compression).is_some() {
                         continue;
                     }
-                    match estimate_column_chunk_size(field, column_array, candidate, compression, page_row_limit) {
+                    match estimate_column_chunk_size(field, column_batches, candidate, compression, page_row_limit) {
                         Ok(size) => {
                             compression_sizes.insert(std::mem::discriminant(&compression), size);
                         }
@@ -292,25 +292,26 @@ fn enumerate_all_combinations(
 /// The bytes of the column in the file: its column chunk, without footer or indexes.
 fn estimate_column_chunk_size(
     field: &Field,
-    column_array: &ArrayRef,
+    column_batches: &[ArrayRef],
     candidate: Candidate,
     compression: Compression,
     page_row_limit: Option<usize>,
 ) -> Result<usize> {
-    let chunks = encode_column(field, column_array, candidate, compression, page_row_limit)?;
+    let chunks = encode_column(field, column_batches, candidate, compression, page_row_limit)?;
     Ok(chunks.iter().map(|c| c.close().metadata.compressed_size() as usize).sum())
 }
 
-/// The rows given to a column writer in one call. Where the pages of a chunk
-/// end depends on it, so a chunk gets the size it has in a file that
-/// `ArrowWriter` writes in batches of this many rows.
-const WRITE_BATCH_ROWS: usize = 65_536;
+/// The rows of the batches a column is read in and given to its writer. The
+/// pages of a chunk depend on the batches, so a chunk gets the size it has in
+/// a file that `ArrowWriter` writes from a reader with this batch size.
+pub const WRITE_BATCH_ROWS: usize = 65_536;
 
-/// Writes a column as one candidate with one compression into column chunks, one per leaf.
+/// Writes a column, given as its batches, as one candidate with one compression
+/// into column chunks, one per leaf.
 /// The size of a combination and the output file both come from here.
 pub fn encode_column(
     field: &Field,
-    column_array: &ArrayRef,
+    column_batches: &[ArrayRef],
     candidate: Candidate,
     compression: Compression,
     page_row_limit: Option<usize>,
@@ -332,10 +333,8 @@ pub fn encode_column(
     let (_, factory) = ArrowWriter::try_new(std::io::sink(), schema, Some(props_builder.build()))?
         .into_serialized_writer()?;
     let mut writers = factory.create_column_writers(0)?;
-    for offset in (0..column_array.len()).step_by(WRITE_BATCH_ROWS) {
-        let rows = WRITE_BATCH_ROWS.min(column_array.len() - offset);
-        let batch = column_array.slice(offset, rows);
-        for (writer, leaf) in writers.iter_mut().zip(compute_leaves(field, &batch)?) {
+    for batch in column_batches {
+        for (writer, leaf) in writers.iter_mut().zip(compute_leaves(field, batch)?) {
             writer.write(&leaf)?;
         }
     }
