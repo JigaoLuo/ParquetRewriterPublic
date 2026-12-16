@@ -396,6 +396,42 @@ pub fn generate_recipes_from_plan(
 
     info!("Beginning creating row group recipes in parallel...");
     let mut reports = Vec::with_capacity(rg_plans.len());
+    for_each_row_group(
+        args,
+        &rg_plans,
+        is_remapping,
+        |plan, batch| {
+            create_rg_recipe(
+                plan.new_rg_idx,
+                batch,
+                args.page_count,
+                &plan.column_metadatas,
+                arrow_schema,
+                compressions_to_test,
+                optimizer,
+                &args.candidates,
+            )
+        },
+        |(rd_recipe, report)| {
+            write(rd_recipe)?;
+            reports.push(report);
+            Ok(())
+        },
+    )?;
+
+    Ok(reports)
+}
+
+/// Reads the row groups of the plans and processes them in parallel,
+/// `--parallel-row-groups` at a time. The results go to `sink` in the order
+/// of the plans.
+fn for_each_row_group<T: Send>(
+    args: &Args,
+    rg_plans: &[RowGroupPlan],
+    is_remapping: bool,
+    process: impl Fn(&RowGroupPlan, RecordBatch) -> Result<T> + Sync,
+    mut sink: impl FnMut(T) -> Result<()>,
+) -> Result<()> {
     for window in rg_plans.chunks(args.parallel_row_groups.max(1)) {
         let results = window
             .par_iter()
@@ -442,27 +478,17 @@ pub fn generate_recipes_from_plan(
                     plan.new_rg_idx
                 );
 
-                create_rg_recipe(
-                    plan.new_rg_idx,
-                    batch,
-                    args.page_count,
-                    &plan.column_metadatas,
-                    arrow_schema,
-                    compressions_to_test,
-                    optimizer,
-                    &args.candidates,
-                )
+                process(plan, batch)
             })
             .collect::<Result<Vec<_>>>()?;
 
         // The results are in the order of the plans.
-        for (rd_recipe, report) in results {
-            write(rd_recipe)?;
-            reports.push(report);
+        for result in results {
+            sink(result)?;
         }
     }
 
-    Ok(reports)
+    Ok(())
 }
 
 /// Reads a RecordBatch from a Parquet file by breaking a large selection into
