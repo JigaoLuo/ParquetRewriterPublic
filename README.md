@@ -48,6 +48,7 @@ Every column chunk is written as each candidate, and the smallest one is kept. A
 | `enc2`    | V2    | off        | `BYTE_STREAM_SPLIT` (INT32, INT64, FLOAT, DOUBLE, FIXED_LEN_BYTE_ARRAY), `DELTA_BYTE_ARRAY` (BYTE_ARRAY) |
 | `dictbig` | V2    | up to 1 GiB | as `v2alp` |
 
+- `--select chunk`: **(Default)** Chooses for each column chunk. `--select column` chooses one candidate for each column of the file, the one with the smallest total; it reads the file twice.
 - `--candidates plain,v1,v2`: Chooses among the listed candidates only. Of two candidates with the same size, the one listed first is kept.
 - `ALP` and `BYTE_STREAM_SPLIT` on integers are recent additions to Parquet. Leave out `v2alp`, `enc1`, `enc2` and `dictbig` if your reader does not know them.
 

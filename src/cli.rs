@@ -9,6 +9,15 @@ use std::hash::{Hash, Hasher};
 // !! Command-line arguments and enums for compression and optimization strategies
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq)]
+pub enum Select {
+    /// Each column chunk gets the candidate that is smallest for it.
+    Chunk,
+    /// Each column gets one candidate for the whole file: the one with the
+    /// smallest total. All row groups are measured before the file is written.
+    Column,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq)]
 pub enum OptimizerStrategy {
     /// Exhaustively check every combination to find the absolute smallest size.
     BruteForce,
@@ -106,6 +115,10 @@ pub struct Args {
         value_name = "LIST"
     )]
     pub candidates: Vec<Candidate>,
+
+    /// Whether a candidate is chosen for each column chunk or once for each column.
+    #[clap(long, value_enum, default_value = "chunk")]
+    pub select: Select,
 }
 
 /// A wrapper for `parquet::basic::Compression` to make it hashable for deduplication.

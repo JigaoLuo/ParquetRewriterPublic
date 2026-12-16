@@ -27,12 +27,14 @@ impl RowGroupReport {
     /// Adds the data for the full enumeration report for a single column.
     pub fn add_full_report_data(
         &mut self,
+        column_index: usize,
         column_name: &str,
         optim_result: &optimizer::ColumnOptimizationResult,
     ) {
         for (candidate, compression_sizes) in &optim_result.all_results {
             self.full_report_rows.push(FullReportRow {
                 row_group_index: self.rg_idx,
+                column_index,
                 column_name: column_name.to_string(),
                 candidate: *candidate,
                 compression_sizes: compression_sizes.clone(),
@@ -44,6 +46,7 @@ impl RowGroupReport {
 /// Holds the data for one row of the full enumeration report.
 pub struct FullReportRow {
     pub row_group_index: usize,
+    pub column_index: usize,
     pub column_name: String,
     pub candidate: Candidate,
     /// Maps a compression type to its estimated size in bytes.

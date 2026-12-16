@@ -1,6 +1,6 @@
 use crate::{
     candidates::Candidate,
-    cli::{parse_size_string, Args},
+    cli::{parse_size_string, Args, Select},
     optimizer::{encode_column, ColumnOptimizer},
     reporting::RowGroupReport,
 };
@@ -17,10 +17,11 @@ use parquet::{
     file::metadata::{ColumnChunkMetaData, ParquetMetaData},
 };
 use rayon::prelude::*;
-use std::{fs::File, path::Path};
+use std::{collections::HashMap, fs::File, path::Path};
 
 
 /// Holds the optimal configuration for a single column.
+#[derive(Clone, Copy)]
 pub struct ColumnConfig {
     pub candidate: Candidate,
     pub compression: Compression,
@@ -394,8 +395,40 @@ pub fn generate_recipes_from_plan(
         (default_plans, false)
     };
 
-    info!("Beginning creating row group recipes in parallel...");
     let mut reports = Vec::with_capacity(rg_plans.len());
+
+    // --select column: measure all row groups, then choose once for each column.
+    let file_configs = match args.select {
+        Select::Chunk => None,
+        Select::Column => {
+            info!("Measuring all row groups to choose for each column...");
+            for_each_row_group(
+                args,
+                &rg_plans,
+                is_remapping,
+                |plan, batch| {
+                    let (_, report) = find_best_column_configs(
+                        plan.new_rg_idx,
+                        &batch,
+                        &plan.column_metadatas,
+                        arrow_schema,
+                        compressions_to_test,
+                        optimizer,
+                        &args.candidates,
+                        calculate_page_row_limit(batch.num_rows(), args.page_count),
+                    )?;
+                    Ok(report)
+                },
+                |report| {
+                    reports.push(report);
+                    Ok(())
+                },
+            )?;
+            Some(choose_for_columns(&reports, arrow_schema, compressions_to_test, optimizer))
+        }
+    };
+
+    info!("Beginning creating row group recipes in parallel...");
     for_each_row_group(
         args,
         &rg_plans,
@@ -410,16 +443,52 @@ pub fn generate_recipes_from_plan(
                 compressions_to_test,
                 optimizer,
                 &args.candidates,
+                file_configs.as_deref(),
             )
         },
         |(rd_recipe, report)| {
             write(rd_recipe)?;
-            reports.push(report);
+            if file_configs.is_none() {
+                reports.push(report);
+            }
             Ok(())
         },
     )?;
 
     Ok(reports)
+}
+
+/// Chooses one configuration for each column of the file, from the sizes of
+/// its column chunks summed over the measured row groups.
+fn choose_for_columns(
+    reports: &[RowGroupReport],
+    arrow_schema: &Schema,
+    compressions_to_test: &[Compression],
+    optimizer: &(dyn ColumnOptimizer + Send + Sync),
+) -> Vec<ColumnConfig> {
+    let mut totals: Vec<Vec<(Candidate, HashMap<_, usize>)>> =
+        vec![Vec::new(); arrow_schema.fields().len()];
+    for row in reports.iter().flat_map(|report| &report.full_report_rows) {
+        let column = &mut totals[row.column_index];
+        match column.iter_mut().find(|(candidate, _)| *candidate == row.candidate) {
+            Some((_, sizes)) => {
+                for (compression, size) in &row.compression_sizes {
+                    *sizes.entry(*compression).or_insert(0) += size;
+                }
+            }
+            None => column.push((row.candidate, row.compression_sizes.clone())),
+        }
+    }
+
+    totals
+        .iter()
+        .zip(arrow_schema.fields())
+        .map(|(sizes, field)| {
+            let ((candidate, compression), _) =
+                optimizer.choose(field, sizes, compressions_to_test);
+            ColumnConfig { candidate, compression }
+        })
+        .collect()
 }
 
 /// Reads the row groups of the plans and processes them in parallel,
@@ -635,7 +704,7 @@ fn find_best_column_configs(
         let column_name = arrow_schema.field(col_idx).name();
 
         // Add data to the report.
-        report.add_full_report_data(column_name, &optim_result);
+        report.add_full_report_data(col_idx, column_name, &optim_result);
 
         // Store the best configuration for building writer properties.
         best_configs.push(ColumnConfig {
@@ -675,20 +744,25 @@ pub fn create_rg_recipe(
     compressions_to_test: &[Compression],
     optimizer: &(dyn ColumnOptimizer + Send + Sync),
     candidates: &[Candidate],
+    file_configs: Option<&[ColumnConfig]>,
 ) -> Result<(RowGroupRecipe, RowGroupReport)> {
     let page_row_limit = calculate_page_row_limit(batch.num_rows(), page_count);
 
     // --- Find Best Configurations ---
-    let (best_configs, report) = find_best_column_configs(
-        rg_idx,
-        &batch,
-        column_metadatas,
-        arrow_schema,
-        compressions_to_test,
-        optimizer,
-        candidates,
-        page_row_limit,
-    )?;
+    let (best_configs, report) = match file_configs {
+        // They were chosen for the whole file.
+        Some(configs) => (configs.to_vec(), RowGroupReport::new(rg_idx)),
+        None => find_best_column_configs(
+            rg_idx,
+            &batch,
+            column_metadatas,
+            arrow_schema,
+            compressions_to_test,
+            optimizer,
+            candidates,
+            page_row_limit,
+        )?,
+    };
 
     // --- Write Each Column With Its Best Configuration ---
     let chunks = best_configs
