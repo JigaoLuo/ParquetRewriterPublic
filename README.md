@@ -17,7 +17,7 @@ cargo run --release -- --input <FILE> --output <FILE> [OPTIONS]
 - `--page-count <N>`: Target pages per row group (Default: `0` [auto]).
 - `--row-group-precise-row-count <N>`: Target exact rows per group.
 - `--compression <STRATEGY>`: `lightweight` (default), `optimal`, or specific codecs.
-- `--encodings <STRATEGY>`: `parquet_v2` (default), `parquet_v1`, or `plain`.
+- `--candidates <LIST>`: The encoding candidates to choose from (Default: all seven).
 - `--optimizer <STRATEGY>`: `brute-force` (default) minimizes column chunk size. `threshold` skips compression unless space savings exceed a user-defined percentage.
 - `--full-report-path <PATH>`: Exports a CSV detailing the decision process for every column.
 
@@ -35,9 +35,20 @@ Larger chunks reduce metadata overhead. Options are mutually exclusive:
 
 #### How to select Encodings?
 
-- `--encodings parquet_v2`: **(Default)** Uses modern, efficient encodings (`DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`).
-- `--encodings parquet_v1`: Restricts to legacy encodings (`PLAIN`, `RLE_DICTIONARY`).
-- `--encodings plain`: Forces raw `PLAIN` encoding.
+Every column chunk is written as each candidate, and the smallest one is kept. A candidate sets the data pages, the dictionary and the encoding together:
+
+| Candidate | Pages | Dictionary | Encoding |
+|-----------|-------|------------|----------|
+| `plain`   | V2    | off        | `PLAIN` |
+| `v1`      | V1    | up to 1 MiB | `PLAIN` once the dictionary is full |
+| `v2`      | V2    | up to 1 MiB | then `DELTA_BINARY_PACKED` (INT32, INT64), `DELTA_BYTE_ARRAY` (BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY), `RLE` (BOOLEAN) |
+| `v2alp`   | V2    | up to 1 MiB | as `v2`, `ALP` for FLOAT and DOUBLE |
+| `enc1`    | V2    | off        | `DELTA_BINARY_PACKED` (INT32, INT64), `ALP` (FLOAT, DOUBLE), `DELTA_LENGTH_BYTE_ARRAY` (BYTE_ARRAY), `DELTA_BYTE_ARRAY` (FIXED_LEN_BYTE_ARRAY), `RLE` (BOOLEAN) |
+| `enc2`    | V2    | off        | `BYTE_STREAM_SPLIT` (INT32, INT64, FLOAT, DOUBLE, FIXED_LEN_BYTE_ARRAY), `DELTA_BYTE_ARRAY` (BYTE_ARRAY) |
+| `dictbig` | V2    | up to 1 GiB | as `v2alp` |
+
+- `--candidates plain,v1,v2`: Chooses among the listed candidates only. Of two candidates with the same size, the one listed first is kept.
+- `ALP` and `BYTE_STREAM_SPLIT` on integers are recent additions to Parquet. Leave out `v2alp`, `enc1`, `enc2` and `dictbig` if your reader does not know them.
 
 #### How to choose the best Compression?
 
