@@ -201,6 +201,7 @@ fn determine_row_group_count(
                         col_array,
                         &encodings,
                         compressions_to_test,
+                        None,
                     )?;
                     estimated_rg_size += optim_result.min_size;
                 }
@@ -561,6 +562,7 @@ fn find_best_column_configs(
     compressions_to_test: &[Compression],
     optimizer: &(dyn ColumnOptimizer + Send + Sync),
     encoding_builder: &EncodingListBuilder,
+    page_row_limit: Option<usize>,
 ) -> Result<(Vec<ColumnConfig>, RowGroupReport)> {
     let mut report = RowGroupReport::new(rg_idx);
 
@@ -596,6 +598,7 @@ fn find_best_column_configs(
                     column_array,
                     &applicable_encodings,
                     compressions_to_test,
+                    page_row_limit,
                 )?;
 
                 Ok(optim_result)
@@ -661,6 +664,7 @@ pub fn create_rg_recipe(
         compressions_to_test,
         optimizer,
         encoding_builder,
+        page_row_limit,
     )?;
 
     // --- Write Each Column With Its Best Configuration ---

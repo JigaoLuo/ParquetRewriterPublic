@@ -32,6 +32,7 @@ pub trait ColumnOptimizer {
         column_array: &ArrayRef,
         applicable_encodings: &[Encoding],
         compressions_to_test: &[Compression],
+        page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult>;
 }
 
@@ -49,6 +50,7 @@ impl ColumnOptimizer for BruteForceOptimizer {
         column_array: &ArrayRef,
         applicable_encodings: &[Encoding],
         compressions_to_test: &[Compression],
+        page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
         // --- Full Enumeration ---
         let all_results = enumerate_all_combinations(
@@ -56,6 +58,7 @@ impl ColumnOptimizer for BruteForceOptimizer {
             column_array,
             applicable_encodings,
             compressions_to_test,
+            page_row_limit,
         )?;
 
         // --- Find Best Combination ---
@@ -101,12 +104,14 @@ impl ColumnOptimizer for ThresholdOptimizer {
         column_array: &ArrayRef,
         applicable_encodings: &[Encoding],
         compressions_to_test: &[Compression],
+        page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
         let all_results = enumerate_all_combinations(
             field,
             column_array,
             applicable_encodings,
             compressions_to_test,
+            page_row_limit,
         )?;
 
         let mut final_candidates = Vec::new();
@@ -217,6 +222,7 @@ impl ColumnOptimizer for LightweightOptimizer {
         column_array: &ArrayRef,
         applicable_encodings: &[Encoding],
         compressions_to_test: &[Compression],
+        page_row_limit: Option<usize>,
     ) -> Result<ColumnOptimizationResult> {
         // The filtering of compressions happens before this function is called.
         // Therefore, its implementation is identical to the BruteForceOptimizer.
@@ -225,6 +231,7 @@ impl ColumnOptimizer for LightweightOptimizer {
             column_array,
             applicable_encodings,
             compressions_to_test,
+            page_row_limit,
         )?;
 
         let ((best_encoding, best_compression), min_size) = all_results
@@ -258,13 +265,14 @@ fn enumerate_all_combinations(
     column_array: &ArrayRef,
     applicable_encodings: &[Encoding],
     compressions_to_test: &[Compression],
+    page_row_limit: Option<usize>,
 ) -> Result<Vec<(Encoding, HashMap<Discriminant<Compression>, usize>)>> {
     let results: Vec<_> = applicable_encodings
             .into_par_iter()
             .map(|&encoding| {
                 let mut compression_sizes = HashMap::new();
                 for &compression in compressions_to_test {
-                    match estimate_column_chunk_size(field, column_array, encoding, compression) {
+                    match estimate_column_chunk_size(field, column_array, encoding, compression, page_row_limit) {
                         Ok(size) => {
                             compression_sizes.insert(std::mem::discriminant(&compression), size);
                         }
@@ -291,8 +299,9 @@ fn estimate_column_chunk_size(
     column_array: &ArrayRef,
     encoding: Encoding,
     compression: Compression,
+    page_row_limit: Option<usize>,
 ) -> Result<usize> {
-    let chunks = encode_column(field, column_array, encoding, compression, None)?;
+    let chunks = encode_column(field, column_array, encoding, compression, page_row_limit)?;
     Ok(chunks.iter().map(|c| c.close().metadata.compressed_size() as usize).sum())
 }
 
